@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import CoreGraphics
 
@@ -20,6 +21,7 @@ final class VirtualDisplay {
     private(set) var pointsHigh: Int
     /// Backing scale: 2 (HiDPI) or 1. A resize may change it.
     private(set) var scale: Int
+    let hdr: Bool
     var pixelsWide: Int { pointsWide * scale }
     var pixelsHigh: Int { pointsHigh * scale }
 
@@ -44,7 +46,34 @@ final class VirtualDisplay {
     /// `restoreOrigin` overrides that saved arrangement (see manageOrigin);
     /// `onOriginChange` reports where the display sits afterwards, so the
     /// caller can persist user drags.
+    static func supportsHDRMode() -> Bool {
+        CGVirtualDisplayMode.instancesRespond(
+            to: NSSelectorFromString("initWithWidth:height:refreshRate:transferFunction:"))
+    }
+
+    @MainActor
+    static func displaySupportsEDR(_ displayID: CGDirectDisplayID) -> Bool {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[key] as? CGDirectDisplayID) == displayID
+        }) else { return false }
+        return screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0
+    }
+
+    private static func makeMode(width: Int, height: Int, refreshRate: CGFloat,
+                                 hdr: Bool) -> CGVirtualDisplayMode {
+        if hdr, supportsHDRMode() {
+            // CoreGraphics private transferFunction == 1 creates an EDR/PQ-capable
+            // virtual display mode on Apple silicon.
+            return CGVirtualDisplayMode(width: UInt(width), height: UInt(height),
+                                        refreshRate: refreshRate, transferFunction: 1)
+        }
+        return CGVirtualDisplayMode(width: UInt(width), height: UInt(height),
+                                    refreshRate: refreshRate)
+    }
+
     init?(name: String, pointsWide: Int, pointsHigh: Int, scale: Int = 2,
+          hdr: Bool = false,
           descriptorMaxPixelsPerAxis: Int, sizeInMillimeters: CGSize,
           serialNum: UInt32 = 0x0001, productID: UInt32 = 0x4F53,
           preferPrimary: Bool = false,
@@ -53,6 +82,7 @@ final class VirtualDisplay {
         self.pointsWide = pointsWide
         self.pointsHigh = pointsHigh
         self.scale = scale < 2 ? 1 : 2
+        self.hdr = hdr && Self.supportsHDRMode()
         // Reserve the longer orientation on both axes. The fixed headroom also
         // covers later receiver scaling changes (for example Larger Text to
         // More Space) without destroying and recreating the virtual display.
@@ -76,6 +106,15 @@ final class VirtualDisplay {
                                            // abandoned (see MacSender)
         descriptor.vendorID = 0x5043       // "PC"
         descriptor.serialNum = serialNum
+        if self.hdr, descriptor.responds(to: NSSelectorFromString("setRedPrimary:")) {
+            // ITU-R BT.2020 primaries with D65 white point.
+            descriptor.redPrimary = CGPoint(x: 0.708, y: 0.292)
+            descriptor.greenPrimary = CGPoint(x: 0.170, y: 0.797)
+            descriptor.bluePrimary = CGPoint(x: 0.131, y: 0.046)
+            descriptor.whitePoint = CGPoint(x: 0.3127, y: 0.3290)
+        } else if hdr {
+            Log.info("CGVirtualDisplay HDR transferFunction/primaries unavailable; creating SDR virtual display")
+        }
         descriptor.terminationHandler = { _, _ in
             Log.info("virtual display terminated by the system")
         }
@@ -85,13 +124,13 @@ final class VirtualDisplay {
         settings = CGVirtualDisplaySettings()
         settings.hiDPI = self.scale == 2 ? 1 : 0
         settings.modes = [
-            CGVirtualDisplayMode(width: UInt(pointsWide), height: UInt(pointsHigh), refreshRate: 60)
+            Self.makeMode(width: pointsWide, height: pointsHigh, refreshRate: 60, hdr: self.hdr)
         ]
         guard display.apply(settings) else {
             Log.info("CGVirtualDisplay applySettings FAILED")
             return nil
         }
-        Log.info("virtual display created: id=\(display.displayID) \(pointsWide)x\(pointsHigh)pt @\(self.scale)x")
+        Log.info("virtual display created: id=\(display.displayID) \(pointsWide)x\(pointsHigh)pt @\(self.scale)x\(self.hdr ? " HDR" : "")")
 
         // macOS defaults the new display to its 1x mode AND can restore a
         // stale saved mode for this serial asynchronously, seconds after the
@@ -142,7 +181,7 @@ final class VirtualDisplay {
         let newSettings = CGVirtualDisplaySettings()
         newSettings.hiDPI = scale == 2 ? 1 : 0
         newSettings.modes = [
-            CGVirtualDisplayMode(width: UInt(pointsWide), height: UInt(pointsHigh), refreshRate: 60)
+            Self.makeMode(width: pointsWide, height: pointsHigh, refreshRate: 60, hdr: hdr)
         ]
         // The enforcement tick must not run between the new mode and its
         // placement: it would re-apply the old origin target, or report

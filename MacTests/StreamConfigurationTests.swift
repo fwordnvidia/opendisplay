@@ -418,5 +418,75 @@ final class StreamConfigurationTests: XCTestCase {
         XCTAssertEqual(capability.codec, "h264")
         XCTAssertEqual(capability.maxWidth, 4096)
         XCTAssertNil(capability.maxHeight)
+        XCTAssertNil(capability.hdr)
+    }
+
+    func testSupportsHDRRequiresHEVCAndAffirmativeCapabilitiesOnBothSides() {
+        let hdrCap = [VideoCapability(codec: "h264"), VideoCapability(codec: "hevc", hdr: true)]
+        let sdrCap = [VideoCapability(codec: "h264"), VideoCapability(codec: "hevc")]
+        let falseCap = [VideoCapability(codec: "hevc", hdr: false)]
+
+        XCTAssertTrue(VideoStreamConfiguration.supportsHDR(
+            codec: "hevc", receiverCapabilities: hdrCap, senderSupportsHDR: true))
+        XCTAssertFalse(VideoStreamConfiguration.supportsHDR(
+            codec: "hevc", receiverCapabilities: hdrCap, senderSupportsHDR: false))
+        XCTAssertFalse(VideoStreamConfiguration.supportsHDR(
+            codec: "h264", receiverCapabilities: hdrCap, senderSupportsHDR: true))
+        XCTAssertFalse(VideoStreamConfiguration.supportsHDR(
+            codec: "hevc", receiverCapabilities: sdrCap, senderSupportsHDR: true))
+        XCTAssertFalse(VideoStreamConfiguration.supportsHDR(
+            codec: "hevc", receiverCapabilities: falseCap, senderSupportsHDR: true))
+        XCTAssertFalse(VideoStreamConfiguration.supportsHDR(
+            codec: "hevc", receiverCapabilities: nil, senderSupportsHDR: true))
+    }
+
+    func testMakeAndMakeForCanvasKeepHDRExclusiveToHEVC() throws {
+        let caps = [VideoCapability(codec: "h264", hdr: true),
+                    VideoCapability(codec: "hevc", maxWidth: 4096, maxHeight: 4096, hdr: true)]
+        let hevcHDR = try VideoStreamConfiguration.make(
+            source: PixelSize(width: 2388, height: 1668), quality: .best,
+            codec: VideoStreamConfiguration.hevcCodec, hdr: true,
+            receiverCapabilities: caps)
+        XCTAssertTrue(hevcHDR.hdr)
+        XCTAssertEqual(hevcHDR.bitrate, StreamQuality.best.bitrate)
+
+        let h264TriedHDR = try VideoStreamConfiguration.make(
+            source: PixelSize(width: 2388, height: 1668), quality: .best,
+            codec: VideoStreamConfiguration.h264Codec, hdr: true,
+            receiverCapabilities: caps)
+        XCTAssertFalse(h264TriedHDR.hdr)
+
+        let canvasHDR = try VideoStreamConfiguration.makeForCanvas(
+            PixelSize(width: 2388, height: 1668),
+            panel: PixelSize(width: 2388, height: 1668),
+            quality: .balanced, codec: VideoStreamConfiguration.hevcCodec,
+            hdr: true, receiverCapabilities: caps)
+        XCTAssertTrue(canvasHDR.hdr)
+    }
+
+    func testHDR10MetadataMasteringDisplayColorVolumeLayout() {
+        let mdcv = HDR10Metadata.masteringDisplayColorVolume
+        XCTAssertEqual(mdcv.count, 24)
+        func u16(_ offset: Int) -> UInt16 {
+            mdcv.withUnsafeBytes {
+                UInt16(bigEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
+            }
+        }
+        func u32(_ offset: Int) -> UInt32 {
+            mdcv.withUnsafeBytes {
+                UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
+            }
+        }
+        // ISO/IEC 23008-2 D.2.28 GBR order + Display P3 + D65 + 1000..0.0001 cd/m²
+        XCTAssertEqual(u16(0), 13_250)
+        XCTAssertEqual(u16(2), 34_500)
+        XCTAssertEqual(u16(4), 7_500)
+        XCTAssertEqual(u16(6), 3_000)
+        XCTAssertEqual(u16(8), 34_000)
+        XCTAssertEqual(u16(10), 16_000)
+        XCTAssertEqual(u16(12), 15_635)
+        XCTAssertEqual(u16(14), 16_450)
+        XCTAssertEqual(u32(16), 10_000_000)
+        XCTAssertEqual(u32(20), 1)
     }
 }

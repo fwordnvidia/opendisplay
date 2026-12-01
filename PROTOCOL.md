@@ -453,7 +453,7 @@ section 4.
 | `cursorImg` | pv 1 | `nw`, `nh`, `ax`, `ay`, `png` | Cursor sprite |
 | `welcome` | pv 2 | `pv`, `min` | Sender's side of the version handshake |
 | `updateRequired` | pv 2 | `target`, `store`, `message` | Peer must update to continue |
-| `streamConfig` | pv 3 (additive) | `codec`, `width`, `height`, `framesPerSecond` | Selected video operating point |
+| `streamConfig` | pv 3 (additive) | `codec`, `width`, `height`, `framesPerSecond`, `hdr`? | Selected video operating point |
 | `power` | pv 3 (additive) | `action` | Ask the receiver to power off (6.6) |
 
 **`pong`** echoes the `t` from the receiver's `ping` unchanged and adds
@@ -589,27 +589,33 @@ instead of a silent failure.
 **`streamConfig`** announces the sender's selected video configuration before
 the first video frame and again after a reconnect or stream reconfiguration.
 `codec` is a lowercase token (`"h264"` or `"hevc"`); `width` and `height` are
-encoded pixels; `framesPerSecond` is the maximum submission rate. Receivers MUST ignore
-unknown fields. A receiver that gets video without `streamConfig` MUST assume
-the legacy H.264 stream. A sender MUST NOT select a non-H.264 codec unless the
-receiver affirmatively advertised it in `videoCaps`.
+encoded pixels; `framesPerSecond` is the maximum submission rate; `hdr` (bool,
+optional) is `true` when transmitting 10-bit HDR10 (HEVC Main10, BT.2020,
+SMPTE ST 2084 PQ) and omitted for SDR. Receivers MUST ignore unknown fields and
+MUST NOT expect `hdr` on SDR streams. A receiver that gets video without
+`streamConfig` MUST assume the legacy H.264 stream. A sender MUST NOT select
+a non-H.264 codec or enable `hdr` unless the receiver affirmatively advertised
+it in `videoCaps`.
 
 ### 6.5 Video capabilities and legacy decode ceiling
 
 Each `hello.videoCaps` entry is an object with a required lowercase `codec`
-token and these optional positive integer limits:
+token and these optional positive integer / boolean limits:
 
 | Field | Meaning |
 |---|---|
 | `maxWidth`, `maxHeight` | Maximum encoded raster for that entry |
 | `maxFrameRate` | Maximum stream rate for that entry |
 | `maxPixelsPerSecond` | Maximum encoded pixel throughput for that entry |
+| `hdr` | Boolean; `true` when the receiver decodes and presents HDR10 (`hevc` only) |
 
 All limits present in one entry apply **together**. Multiple entries for the
 same codec are alternative supported envelopes; they are not maxima that may
-be freely combined. Unknown codecs and fields MUST be ignored. The sender
-intersects a receiver entry with its own encoder constraints and the requested
-desktop/quality policy, then reports the result with `streamConfig`.
+be freely combined. Unknown codecs and fields MUST be ignored. All fields are
+additive at `pv` 3 with no version bump: older peers ignore `hdr` and remain on
+SDR. The sender intersects a receiver entry with its own encoder constraints
+and the requested desktop/quality policy, then reports the result with
+`streamConfig`.
 
 Every official receiver advertises H.264. A receiver with a hardware HEVC
 decoder also advertises HEVC: the Mac receiver up to 5120×2880 at 60 FPS, the

@@ -149,12 +149,13 @@ struct ReceiverScreen: View {
             ZStack {
                 if isStreaming {
                     Color.black.ignoresSafeArea()
+                    let useMetal = metalRenderer && !model.receiver.isHDRStream
                     VideoLayerView(displayLayer: model.receiver.displayLayer,
                                    receiver: model.receiver,
-                                   useMetal: metalRenderer,
+                                   useMetal: useMetal,
                                    hardwareInputEnabled: hardwareInputEnabled && !showSettings
                                        && !showOnboarding && requiredUpdate == nil)
-                        .id(metalRenderer)   // rebuild the layer tree on toggle
+                        .id(useMetal)   // rebuild the layer tree on toggle
                         .ignoresSafeArea()
                     if showAnalytics {
                         VStack {
@@ -691,7 +692,8 @@ final class ReceiverModel: ObservableObject {
         applyPanel(pixelsWide: Int(max(native.width, native.height)),
                    pixelsHigh: Int(min(native.width, native.height)),
                    scale: Double(UIScreen.main.nativeScale),
-                   displayMaxFrameRate: UIScreen.main.maximumFramesPerSecond)
+                   displayMaxFrameRate: UIScreen.main.maximumFramesPerSecond,
+                   hdr: Self.screenSupportsHDR(UIScreen.main))
         if let budget = DecodeBudget.maxPixelsPerSecond(model: DecodeBudget.currentModel) {
             receiver.setDecodeBudget(maxPixelsPerSecond: budget)
         }
@@ -728,11 +730,23 @@ final class ReceiverModel: ObservableObject {
                                                 nativeScale: screen.nativeScale)
         else { return }
         applyPanel(pixelsWide: panel.pixelsWide, pixelsHigh: panel.pixelsHigh,
-                   scale: panel.scale, displayMaxFrameRate: screen.maximumFramesPerSecond)
+                   scale: panel.scale, displayMaxFrameRate: screen.maximumFramesPerSecond,
+                   hdr: Self.screenSupportsHDR(screen))
+    }
+
+    private static func screenSupportsHDR(_ screen: UIScreen) -> Bool {
+        var supportsHDR = false
+        if #available(iOS 16.0, *) {
+            supportsHDR = screen.potentialEDRHeadroom > 1.0
+        }
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "forceHDROffer") { supportsHDR = true }
+        #endif
+        return supportsHDR
     }
 
     private func applyPanel(pixelsWide w: Int, pixelsHigh h: Int, scale: Double,
-                            displayMaxFrameRate: Int) {
+                            displayMaxFrameRate: Int, hdr: Bool) {
         // HEVC is bounded by the window in either orientation, so a large
         // mirrored Mac display is scaled to what this window can show
         // instead of sent in full.
@@ -741,7 +755,7 @@ final class ReceiverModel: ObservableObject {
             maxEncodeWide: nil, maxEncodeHigh: nil,
             hevc: decodesHEVC
                 ? VideoCapability(codec: "hevc", maxWidth: longSide, maxHeight: longSide,
-                                  maxFrameRate: 60)
+                                  maxFrameRate: 60, hdr: hdr ? true : nil)
                 : nil)
         receiver.setPanel(pixelsWide: w, pixelsHigh: h, scale: scale,
                           displayMaxFrameRate: displayMaxFrameRate,

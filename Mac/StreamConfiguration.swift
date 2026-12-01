@@ -64,6 +64,16 @@ struct VideoStreamConfiguration: Equatable {
     let encodedSize: PixelSize
     let bitrate: Int
     let framesPerSecond: Int
+    let hdr: Bool
+
+    init(codec: String, encodedSize: PixelSize, bitrate: Int,
+         framesPerSecond: Int, hdr: Bool = false) {
+        self.codec = codec
+        self.encodedSize = encodedSize
+        self.bitrate = bitrate
+        self.framesPerSecond = framesPerSecond
+        self.hdr = hdr
+    }
 
     enum SelectionError: LocalizedError, Equatable {
         case invalidSource
@@ -95,18 +105,34 @@ struct VideoStreamConfiguration: Equatable {
         return hevcCodec
     }
 
+    /// HDR10 policy: stream 10-bit HEVC BT.2020 PQ only when HEVC is selected,
+    /// the sender supports HDR capture/encode, and the receiver affirmatively
+    /// advertises `hdr: true` on an HEVC capability entry.
+    static func supportsHDR(codec: String,
+                            receiverCapabilities: [VideoCapability]?,
+                            senderSupportsHDR: Bool) -> Bool {
+        guard senderSupportsHDR,
+              codec.lowercased() == hevcCodec,
+              let receiverCapabilities else { return false }
+        return receiverCapabilities.contains {
+            $0.codec.lowercased() == hevcCodec && $0.hdr == true
+        }
+    }
+
     /// `presentable` is the receiver's physical panel (PROTOCOL.md 6.7): the
     /// source is fitted inside it before the quality preset scales it, so no
     /// stream is larger than the receiver can show 1:1.
     static func make(source: PixelSize,
                      quality: StreamQuality,
                      codec: String = h264Codec,
+                     hdr: Bool = false,
                      legacyCeiling: PixelSize? = nil,
                      receiverCapabilities: [VideoCapability]? = nil,
                      displayMaxFrameRate: Int? = nil,
                      presentable: PixelSize? = nil,
                      requestedFramesPerSecond: Int = defaultFramesPerSecond) throws -> Self {
         guard source.width > 0, source.height > 0 else { throw SelectionError.invalidSource }
+        let effectiveHDR = hdr && codec.lowercased() == hevcCodec
 
         let shown = fit(source, inside: presentable)
         let scaled = PixelSize(
@@ -172,7 +198,7 @@ struct VideoStreamConfiguration: Equatable {
                                         requested: fps)
             }
             return Self(codec: codec, encodedSize: size, bitrate: quality.bitrate,
-                        framesPerSecond: fps)
+                        framesPerSecond: fps, hdr: effectiveHDR)
         }
 
         // Prefer the most detailed valid receiver constraint set, then the
@@ -220,17 +246,20 @@ struct VideoStreamConfiguration: Equatable {
                               panel: PixelSize,
                               quality: StreamQuality,
                               codec: String = h264Codec,
+                              hdr: Bool = false,
                               legacyCeiling: PixelSize? = nil,
                               receiverCapabilities: [VideoCapability]? = nil,
                               displayMaxFrameRate: Int? = nil,
                               presentable: PixelSize? = nil) throws -> Self {
         let fromCanvas = try make(source: canvas, quality: quality, codec: codec,
+                                  hdr: hdr,
                                   legacyCeiling: legacyCeiling,
                                   receiverCapabilities: receiverCapabilities,
                                   displayMaxFrameRate: displayMaxFrameRate,
                                   presentable: presentable)
         guard panel != canvas,
               let fromPanel = try? make(source: panel, quality: quality, codec: codec,
+                                        hdr: hdr,
                                         legacyCeiling: legacyCeiling,
                                         receiverCapabilities: receiverCapabilities,
                                         displayMaxFrameRate: displayMaxFrameRate,

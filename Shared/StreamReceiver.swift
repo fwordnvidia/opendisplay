@@ -76,6 +76,8 @@ final class StreamReceiver: ObservableObject {
     @Published var peerSignal: PeerUpdateSignal?
     /// Mac protocol version from the most recent `welcome` message.
     @Published private(set) var macProtocolVersion = WireProtocol.assumedWhenAbsent
+    /// True while the active stream carries HDR10 metadata.
+    @Published private(set) var isHDRStream = false
 
     /// True when the connected Mac understands pencil/proximity wire messages.
     var macSupportsPreciseScroll: Bool { macProtocolVersion >= WireProtocol.preciseScrollWireVersion }
@@ -133,6 +135,7 @@ final class StreamReceiver: ObservableObject {
     private let idleFrameDumper = IdleFrameDumper.makeIfEnabled()
     #endif
     private var streamCodec = "h264"
+    private var streamHDR = false
     private var vps: Data?
     private var sps: Data?
     private var pps: Data?
@@ -865,18 +868,30 @@ final class StreamReceiver: ObservableObject {
                 Log.info("unsupported stream codec selected: \(codec)")
                 return
             }
-            if streamCodec != codec {
+            let hdr = codec == "hevc" && ((obj["hdr"] as? Bool) ?? false)
+            if streamCodec != codec || streamHDR != hdr {
                 streamCodec = codec
+                streamHDR = hdr
                 vps = nil
                 sps = nil
                 pps = nil
                 formatDesc = nil
                 displayLayer.flushAndRemoveImage()
+                if let session = decompressionSession {
+                    VTDecompressionSessionInvalidate(session)
+                    decompressionSession = nil
+                }
+                DispatchQueue.main.async {
+                    self.isHDRStream = hdr
+                    if #available(macOS 26.0, iOS 26.0, *) {
+                        self.displayLayer.preferredDynamicRange = hdr ? .high : .standard
+                    }
+                }
             }
             let width = obj["width"] as? Int ?? 0
             let height = obj["height"] as? Int ?? 0
             let fps = obj["framesPerSecond"] as? Int ?? 0
-            Log.info("stream configuration: \(codec.uppercased()) \(width)x\(height) @\(fps)fps")
+            Log.info("stream configuration: \(codec.uppercased())\(hdr ? " HDR" : "") \(width)x\(height) @\(fps)fps")
         case WireMessage.power:
             let action = (obj["action"] as? String).flatMap(PowerAction.init(rawValue:))
             guard let action, powerActions.contains(action),
@@ -922,12 +937,19 @@ final class StreamReceiver: ObservableObject {
         buffer.removeAll(keepingCapacity: true)
         formatDesc = nil
         streamCodec = "h264"
+        streamHDR = false
         vps = nil
         sps = nil
         pps = nil
         lastFrameAt = nil
         frameIntervals.removeAll()
         decodeFlushes = 0
+        DispatchQueue.main.async {
+            self.isHDRStream = false
+            if #available(macOS 26.0, iOS 26.0, *) {
+                self.displayLayer.preferredDynamicRange = .standard
+            }
+        }
         // The normal AVSampleBufferDisplayLayer path must never inherit the
         // previous session's last frame. The cursor is a separate channel, so
         // retaining that image can otherwise look like a live desktop even
@@ -973,6 +995,7 @@ final class StreamReceiver: ObservableObject {
             if let v = hevc.maxFrameRate { entry["maxFrameRate"] = v }
             // The decode budget describes the device's decoder, not a codec.
             if let v = hevc.maxPixelsPerSecond ?? maxPixelsPerSecond { entry["maxPixelsPerSecond"] = v }
+            if hevc.hdr == true { entry["hdr"] = true }
             videoCaps.append(entry)
         }
         hello["videoCaps"] = videoCaps
@@ -1321,6 +1344,12 @@ final class StreamReceiver: ObservableObject {
     }
 
     private func buildHEVCFormatDescription(vps: Data, sps: Data, pps: Data) {
+        let extensions: CFDictionary? = streamHDR ? ([
+            kCMFormatDescriptionExtension_ColorPrimaries: kCMFormatDescriptionColorPrimaries_ITU_R_2020,
+            kCMFormatDescriptionExtension_TransferFunction: kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ,
+            kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_2020,
+            kCMFormatDescriptionExtension_MasteringDisplayColorVolume: HDR10Metadata.masteringDisplayColorVolume as CFData,
+        ] as CFDictionary) : nil
         vps.withUnsafeBytes { vpsBuf in
             sps.withUnsafeBytes { spsBuf in
                 pps.withUnsafeBytes { ppsBuf in
@@ -1336,7 +1365,7 @@ final class StreamReceiver: ObservableObject {
                         parameterSetPointers: ptrs,
                         parameterSetSizes: sizes,
                         nalUnitHeaderLength: 4,
-                        extensions: nil,
+                        extensions: extensions,
                         formatDescriptionOut: &formatDesc)
                     if status != noErr { Log.info("HEVC format description FAILED: \(status)") }
                 }
@@ -1344,8 +1373,18 @@ final class StreamReceiver: ObservableObject {
         }
         if let formatDesc {
             let dims = CMVideoFormatDescriptionGetDimensions(formatDesc)
-            Log.info("HEVC format description built: \(dims.width)x\(dims.height)")
+            func tag(_ key: CFString) -> String {
+                (CMFormatDescriptionGetExtension(formatDesc, extensionKey: key) as? String) ?? "-"
+            }
+            Log.info("HEVC format description built: \(dims.width)x\(dims.height) hdr=\(streamHDR) "
+                + "primaries=\(tag(kCMFormatDescriptionExtension_ColorPrimaries)) "
+                + "transfer=\(tag(kCMFormatDescriptionExtension_TransferFunction)) "
+                + "matrix=\(tag(kCMFormatDescriptionExtension_YCbCrMatrix))")
+            let hdr = streamHDR
             DispatchQueue.main.async {
+                if #available(macOS 26.0, iOS 26.0, *) {
+                    self.displayLayer.preferredDynamicRange = hdr ? .high : .standard
+                }
                 self.videoSize = CGSize(width: Int(dims.width), height: Int(dims.height))
             }
             setStatus("Receiving \(dims.width)×\(dims.height)")
@@ -1402,11 +1441,12 @@ final class StreamReceiver: ObservableObject {
         idleFrameDumper?.push(sample)
         #endif
 
-        if loggedDisplayPath != (useMetalPath && onDecodedFrame != nil) {
-            loggedDisplayPath = useMetalPath && onDecodedFrame != nil
-            Log.info("display path: metal=\(useMetalPath) sink=\(onDecodedFrame != nil)")
+        let useMetal = useMetalPath && !streamHDR && onDecodedFrame != nil
+        if loggedDisplayPath != useMetal {
+            loggedDisplayPath = useMetal
+            Log.info("display path: metal=\(useMetalPath) hdr=\(streamHDR) sink=\(onDecodedFrame != nil)")
         }
-        if useMetalPath, onDecodedFrame != nil {
+        if useMetal {
             decodeAndRender(sample, captureMs: captureMs)
         } else {
             // Display immediately: low latency, no PTS scheduling.
@@ -1472,7 +1512,9 @@ final class StreamReceiver: ObservableObject {
             stats.rttMs = lastRttMs
             stats.e2eSamples = e2eRing
             stats.transport = transport
-            stats.codec = streamCodec == "hevc" ? "HEVC" : "H.264"
+            stats.codec = streamCodec == "hevc"
+                ? (streamHDR ? "HEVC HDR" : "HEVC")
+                : "H.264"
             let medianInterval = percentile(frameIntervals, 0.5)
             stats.hitches = frameIntervals.filter { $0 > medianInterval * 1.5 }.count
             stats.macDrops = macDrops

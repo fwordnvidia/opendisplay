@@ -228,6 +228,9 @@ final class SenderController: ObservableObject {
     @Published var quality = StreamQuality(rawValue: UserDefaults.standard.string(forKey: "quality") ?? "") ?? .best {
         didSet { UserDefaults.standard.set(quality.rawValue, forKey: "quality") }
     }
+    @Published var hdr = UserDefaults.standard.bool(forKey: "hdr") {
+        didSet { UserDefaults.standard.set(hdr, forKey: "hdr") }
+    }
 
     var running: Bool { !sessions.isEmpty }
 
@@ -738,7 +741,8 @@ final class SenderController: ObservableObject {
 
         let name = label(for: target)
         let sender = MacSender(transport: transport, name: name, mode: mode,
-                               quality: quality, displaySerial: Self.displaySerial(for: id),
+                               quality: quality, hdrEnabled: hdr,
+                               displaySerial: Self.displaySerial(for: id),
                                identityOffset: identityOffset(for: id),
                                awaitingWake: awaitingWake)
         let session = DeviceSession(id: id, target: target, name: name, sender: sender)
@@ -1116,6 +1120,16 @@ struct ContentView: View {
                     Text(controller.quality.explanation)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                if MacSender.hardwareHDRSupported {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("HDR", isOn: $controller.hdr)
+                            .onChange(of: controller.hdr) { controller.restartAll() }
+                        Text("Streams 10-bit HDR10 when the connected display supports HDR.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 4) {

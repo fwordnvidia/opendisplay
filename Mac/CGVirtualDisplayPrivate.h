@@ -21,6 +21,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(readonly, nonatomic) NSUInteger height;
 
 - (instancetype)initWithWidth:(NSUInteger)arg1 height:(NSUInteger)arg2 refreshRate:(CGFloat)arg3;
+- (instancetype)initWithWidth:(NSUInteger)arg1 height:(NSUInteger)arg2 refreshRate:(CGFloat)arg3 transferFunction:(unsigned int)arg4;
 
 @end
 
@@ -63,6 +64,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) unsigned int serialNum;
 @property(nonatomic) unsigned int productID;
 @property(nonatomic) unsigned int vendorID;
+@property(nonatomic) CGPoint redPrimary;
+@property(nonatomic) CGPoint greenPrimary;
+@property(nonatomic) CGPoint bluePrimary;
+@property(nonatomic) CGPoint whitePoint;
 @property(copy, nonatomic) void (^terminationHandler)(id, CGVirtualDisplay*);
 
 - (instancetype)init;

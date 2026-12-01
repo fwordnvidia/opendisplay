@@ -21,6 +21,10 @@ final class VideoEncoderConfigurationTests: XCTestCase {
         codec: VideoStreamConfiguration.hevcCodec,
         encodedSize: PixelSize(width: 1920, height: 1080),
         bitrate: 10_000_000, framesPerSecond: 55)
+    private let hevcHDR = VideoStreamConfiguration(
+        codec: VideoStreamConfiguration.hevcCodec,
+        encodedSize: PixelSize(width: 1920, height: 1080),
+        bitrate: 18_000_000, framesPerSecond: 60, hdr: true)
 
     private let lowLatency = kVTVideoEncoderSpecification_EnableLowLatencyRateControl
     private let hardwareOnly = kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder
@@ -95,6 +99,24 @@ final class VideoEncoderConfigurationTests: XCTestCase {
         ])
     }
 
+    func testHEVCHDRSessionPropertiesUseMain10AndBT2020PQMetadata() {
+        assertProperties(VideoEncoder.properties(for: hevcHDR, bitrate: hevcHDR.bitrate), [
+            (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
+            (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
+            (kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main10_AutoLevel),
+            (kVTCompressionPropertyKey_MaxKeyFrameInterval, 3600 as CFNumber),
+            (kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 60 as CFNumber),
+            (kVTCompressionPropertyKey_MaxFrameDelayCount, 0 as CFNumber),
+            (kVTCompressionPropertyKey_AverageBitRate, 18_000_000 as CFNumber),
+            (kVTCompressionPropertyKey_ExpectedFrameRate, 60 as CFNumber),
+            (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue),
+            (kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020),
+            (kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ),
+            (kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020),
+            (kVTCompressionPropertyKey_MasteringDisplayColorVolume, HDR10Metadata.masteringDisplayColorVolume as CFData),
+        ])
+    }
+
     // MARK: - Live sessions
 
     func testALiveLowLatencyH264SessionReadsBackWhatWasSet() throws {
@@ -111,6 +133,17 @@ final class VideoEncoderConfigurationTests: XCTestCase {
 
     func testALiveStandardHEVCSessionReadsBackWhatWasSet() throws {
         try assertLiveSession(hevc, lowLatency: false)
+    }
+
+    func testALiveLowLatencyHEVCHDRSessionReadsBackMain10AndPQ() throws {
+        #if arch(arm64)
+        guard VideoEncoder.canEncodeHEVC10Bit(hevcHDR.encodedSize) else {
+            throw EncoderTestMachine.cannotRun("hardware 10-bit HEVC encoder unavailable")
+        }
+        try assertLiveSession(hevcHDR, lowLatency: true)
+        #else
+        throw EncoderTestMachine.cannotRun("10-bit HEVC HDR encode requires Apple silicon")
+        #endif
     }
 
     /// The specification is not readable from a session, the encoder it
@@ -148,12 +181,19 @@ final class VideoEncoderConfigurationTests: XCTestCase {
         kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality as String,
     ]
 
+    private static let optionalHDRProperties: Set<String> = [
+        kVTCompressionPropertyKey_ColorPrimaries as String,
+        kVTCompressionPropertyKey_TransferFunction as String,
+        kVTCompressionPropertyKey_YCbCrMatrix as String,
+        kVTCompressionPropertyKey_MasteringDisplayColorVolume as String,
+    ]
+
     /// Whether a session that does not report `key` fails the test.
     private static func mustReport(_ key: String, hardware: Bool,
                                    rateControl: VideoEncoder.RateControl) -> Bool {
         if reportedByEveryEncoder.contains(key) { return true }
         #if arch(arm64)
-        return hardware && rateControl == .standard
+        return hardware && rateControl == .standard && !optionalHDRProperties.contains(key)
         #else
         return false
         #endif
@@ -195,7 +235,8 @@ final class VideoEncoderConfigurationTests: XCTestCase {
                 // A property added to the session has to be sorted into one
                 // of the two sets above before this test says anything.
                 XCTAssertTrue(Self.reportedByEveryEncoder.contains(key)
-                                  || Self.reportedByTheStandardHardwareEncoderOnly.contains(key),
+                                  || Self.reportedByTheStandardHardwareEncoderOnly.contains(key)
+                                  || (configuration.hdr && Self.optionalHDRProperties.contains(key)),
                               "\(key) is not classified", line: line)
                 guard let value = Self.copyProperty(session, property.key) else {
                     XCTAssertFalse(Self.mustReport(key, hardware: hardware, rateControl: rateControl),

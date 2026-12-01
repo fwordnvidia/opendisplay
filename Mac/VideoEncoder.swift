@@ -520,14 +520,19 @@ final class VideoEncoder {
     /// ignores the ones an encoder does not support.
     static func properties(for configuration: VideoStreamConfiguration,
                            bitrate: Int) -> [(key: CFString, value: CFTypeRef)] {
-        [
+        let profile: CFString
+        if configuration.codec == VideoStreamConfiguration.hevcCodec {
+            profile = configuration.hdr
+                ? kVTProfileLevel_HEVC_Main10_AutoLevel
+                : kVTProfileLevel_HEVC_Main_AutoLevel
+        } else {
+            profile = kVTProfileLevel_H264_High_AutoLevel
+        }
+        var props: [(key: CFString, value: CFTypeRef)] = [
             // Low-latency settings: real-time, no B-frames, periodic keyframes.
             (kVTCompressionPropertyKey_RealTime, kCFBooleanTrue),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse),
-            (kVTCompressionPropertyKey_ProfileLevel,
-             configuration.codec == VideoStreamConfiguration.hevcCodec
-                 ? kVTProfileLevel_HEVC_Main_AutoLevel
-                 : kVTProfileLevel_H264_High_AutoLevel),
+            (kVTCompressionPropertyKey_ProfileLevel, profile),
             // No periodic IDRs: each one is a bitrate spike → transmit-time hiccup.
             // TCP never loses data, and we force a keyframe on reconnect/drop.
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, 3600 as CFNumber),
@@ -537,6 +542,13 @@ final class VideoEncoder {
             (kVTCompressionPropertyKey_ExpectedFrameRate, configuration.framesPerSecond as CFNumber),
             (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue),
         ]
+        if configuration.hdr {
+            props.append((kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_2020))
+            props.append((kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ))
+            props.append((kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_2020))
+            props.append((kVTCompressionPropertyKey_MasteringDisplayColorVolume, HDR10Metadata.masteringDisplayColorVolume as CFData))
+        }
+        return props
     }
 
     // MARK: - Session creation
@@ -613,6 +625,34 @@ final class VideoEncoder {
         return ok
     }
 
+    /// Throwaway hardware 10-bit HEVC Main10 session at this size, cached per size.
+    static func canEncodeHEVC10Bit(_ size: PixelSize,
+                                   log: (String) -> Void = { Log.info($0) }) -> Bool {
+        let key = "\(size.width)x\(size.height)-10bit"
+        hevcProbeLock.lock()
+        defer { hevcProbeLock.unlock() }
+        if let known = hevcProbeResults[key] { return known }
+        var session: VTCompressionSession?
+        let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: kCFBooleanTrue] as CFDictionary
+        let status = VTCompressionSessionCreate(
+            allocator: nil, width: Int32(size.width), height: Int32(size.height),
+            codecType: kCMVideoCodecType_HEVC, encoderSpecification: spec,
+            imageBufferAttributes: nil, compressedDataAllocator: nil,
+            outputCallback: nil, refcon: nil, compressionSessionOut: &session)
+        var ok = false
+        if status == noErr, let session {
+            let profileStatus = VTSessionSetProperty(
+                session, key: kVTCompressionPropertyKey_ProfileLevel,
+                value: kVTProfileLevel_HEVC_Main10_AutoLevel)
+            let prepareStatus = VTCompressionSessionPrepareToEncodeFrames(session)
+            VTCompressionSessionInvalidate(session)
+            ok = profileStatus == noErr && prepareStatus == noErr
+        }
+        hevcProbeResults[key] = ok
+        if !ok { log("HEVC Main10 encoder unavailable at \(size.width)x\(size.height); using SDR") }
+        return ok
+    }
+
     // MARK: - VideoToolbox NALUs -> Annex B
 
     private static let startCode: [UInt8] = [0, 0, 0, 1]
@@ -639,25 +679,30 @@ final class VideoEncoder {
         // On keyframes, prepend decoder parameter sets from the format description.
         if isKeyframe(sample), let fmt = CMSampleBufferGetFormatDescription(sample) {
             let hevc = CMFormatDescriptionGetMediaSubType(fmt) == kCMVideoCodecType_HEVC
-            for i in 0..<(hevc ? 3 : 2) {  // HEVC: VPS/SPS/PPS; H.264: SPS/PPS
+            var index = 0
+            var limit = hevc ? 3 : 2  // HEVC: VPS/SPS/PPS; H.264: SPS/PPS
+            while index < limit {
                 var psPtr: UnsafePointer<UInt8>?
                 var psLen = 0
+                var count = 0
                 let status = hevc
                     ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
-                        fmt, parameterSetIndex: i,
+                        fmt, parameterSetIndex: index,
                         parameterSetPointerOut: &psPtr,
                         parameterSetSizeOut: &psLen,
-                        parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                        parameterSetCountOut: &count,
+                        nalUnitHeaderLengthOut: nil)
                     : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-                        fmt, parameterSetIndex: i,
+                        fmt, parameterSetIndex: index,
                         parameterSetPointerOut: &psPtr,
                         parameterSetSizeOut: &psLen,
                         parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
-                if status == noErr,
-                   let psPtr {
+                if hevc, index == 0, status == noErr, count > 0 { limit = count }
+                if status == noErr, let psPtr {
                     out.append(contentsOf: startCode)
                     out.append(Data(bytes: psPtr, count: psLen))
                 }
+                index += 1
             }
         }
         // Convert AVCC (4-byte length-prefixed NALUs) to Annex B start codes.

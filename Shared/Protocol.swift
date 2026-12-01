@@ -64,13 +64,41 @@ struct VideoCapability: Codable, Equatable {
     let maxHeight: Int?
     let maxFrameRate: Int?
     let maxPixelsPerSecond: Int?
+    let hdr: Bool?
 
     init(codec: String, maxWidth: Int? = nil, maxHeight: Int? = nil,
-         maxFrameRate: Int? = nil, maxPixelsPerSecond: Int? = nil) {
+         maxFrameRate: Int? = nil, maxPixelsPerSecond: Int? = nil,
+         hdr: Bool? = nil) {
         self.codec = codec
         self.maxWidth = maxWidth
         self.maxHeight = maxHeight
         self.maxFrameRate = maxFrameRate
         self.maxPixelsPerSecond = maxPixelsPerSecond
+        self.hdr = hdr
     }
+}
+
+/// Static HDR10 (SMPTE ST 2086) mastering display color volume metadata in the
+/// 24-byte big-endian GBR order specified by ISO/IEC 23008-2 D.2.28 / CTA-861.3.
+enum HDR10Metadata {
+    /// Display P3 primaries with D65 white point and 1000..0.0001 cd/m²
+    /// mastering luminance bounds (0.00002 chromaticity, 0.0001 nit units).
+    static let masteringDisplayColorVolume: Data = {
+        var data = Data(capacity: 24)
+        func appendUInt16(_ value: UInt16) {
+            var be = value.bigEndian
+            withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+        }
+        func appendUInt32(_ value: UInt32) {
+            var be = value.bigEndian
+            withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
+        }
+        appendUInt16(13_250); appendUInt16(34_500)   // Green (0.265, 0.690)
+        appendUInt16(7_500);  appendUInt16(3_000)    // Blue  (0.150, 0.060)
+        appendUInt16(34_000); appendUInt16(16_000)   // Red   (0.680, 0.320)
+        appendUInt16(15_635); appendUInt16(16_450)   // D65   (0.3127, 0.3290)
+        appendUInt32(10_000_000)                     // Max luminance: 1000 cd/m²
+        appendUInt32(1)                              // Min luminance: 0.0001 cd/m²
+        return data
+    }()
 }

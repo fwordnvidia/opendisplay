@@ -94,6 +94,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private let endpointName: String
     private let mode: CaptureMode
     private let quality: StreamQuality
+    private let hdrEnabled: Bool
     // Stable per-device serial for the virtual display, so macOS can tell
     // multiple OpenDisplay monitors apart and persist their arrangement.
     private let displaySerial: UInt32
@@ -163,10 +164,25 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     // hello offers HEVC, an HEVC stream is neither announced nor sent to it.
     private var helloSeenOnConnection = false
     private var peerAcceptsActiveCodec: Bool {
-        guard activeStreamConfigurationSnapshot?.codec == VideoStreamConfiguration.hevcCodec
-        else { return true }
-        return helloSeenOnConnection && lastHello?.videoCaps?.contains(where: {
-            $0.codec.lowercased() == VideoStreamConfiguration.hevcCodec }) == true
+        guard let active = activeStreamConfigurationSnapshot else { return true }
+        if active.codec == VideoStreamConfiguration.hevcCodec {
+            guard helloSeenOnConnection,
+                  let caps = lastHello?.videoCaps,
+                  caps.contains(where: { $0.codec.lowercased() == VideoStreamConfiguration.hevcCodec })
+            else { return false }
+        }
+        if active.hdr {
+            #if DEBUG
+            if UserDefaults.standard.bool(forKey: "forceHDR") {
+                return active.codec.lowercased() == VideoStreamConfiguration.hevcCodec
+            }
+            #endif
+            return VideoStreamConfiguration.supportsHDR(
+                codec: active.codec,
+                receiverCapabilities: lastHello?.videoCaps,
+                senderSupportsHDR: true)
+        }
+        return true
     }
     private var stopped = false
     // The liveness monitors are self-rescheduling chains guarded only by
@@ -380,12 +396,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private var baseBitrate = 0
 
     init(transport: SenderTransport, name: String, mode: CaptureMode,
-         quality: StreamQuality = .best, displaySerial: UInt32 = 0x0001,
+         quality: StreamQuality = .best, hdrEnabled: Bool = false,
+         displaySerial: UInt32 = 0x0001,
          identityOffset: UInt32 = 0, awaitingWake: Bool = false) {
         self.transport = transport
         self.endpointName = name
         self.mode = mode
         self.quality = quality
+        self.hdrEnabled = hdrEnabled
         self.displaySerial = displaySerial
         self.baseIdentityOffset = identityOffset
         self.awaitingWake = awaitingWake
@@ -618,11 +636,39 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         return false
         #endif
     }()
+    static let hardwareHDRSupported: Bool = {
+        #if arch(arm64)
+        guard #available(macOS 15.0, *), VirtualDisplay.supportsHDRMode() else {
+            return false
+        }
+        let available = VideoEncoder.canEncodeHEVC10Bit(PixelSize(width: 1920, height: 1080))
+        Log.info("hardware HDR encoder: \(available ? "available" : "unavailable")")
+        return available
+        #else
+        return false
+        #endif
+    }()
     private var hevcEncoderFailed: Bool {
         get { pipelineLock.lock(); defer { pipelineLock.unlock() }; return hevcEncoderFailedStorage }
         set { pipelineLock.lock(); hevcEncoderFailedStorage = newValue; pipelineLock.unlock() }
     }
     private var hevcEncoderFailedStorage = false
+    private var hdrFailed: Bool {
+        get { pipelineLock.lock(); defer { pipelineLock.unlock() }; return hdrFailedStorage }
+        set { pipelineLock.lock(); hdrFailedStorage = newValue; pipelineLock.unlock() }
+    }
+    private var hdrFailedStorage = false
+
+    private func shouldUseHDR(for info: PhoneInfo, codec: String) -> Bool {
+        guard hdrEnabled, !hdrFailed, Self.hardwareHDRSupported else { return false }
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "forceHDR") {
+            return codec.lowercased() == VideoStreamConfiguration.hevcCodec
+        }
+        #endif
+        return VideoStreamConfiguration.supportsHDR(
+            codec: codec, receiverCapabilities: info.videoCaps, senderSupportsHDR: true)
+    }
 
     /// A session can be created and then reject every frame, which leaves the
     /// receiver black. For HEVC that is recoverable: after a run of failures
@@ -632,6 +678,17 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private func handlePersistentFailure(of failing: VideoEncoder) {
         // A stream that has moved on to another encoder starts its own count.
         guard failing === encoder else { return }
+        if failing.configuration.hdr {
+            pipelineLock.lock()
+            let fallBackToSDR = !hdrFailedStorage
+            if fallBackToSDR { hdrFailedStorage = true }
+            pipelineLock.unlock()
+            guard fallBackToSDR else { return }
+            Log.info("HEVC HDR encoder failed \(VideoEncoder.persistentFailureThreshold) frames in a row; switching to SDR")
+            guard let info = lastHello else { return }
+            Task { await self.reconfigure(info) }
+            return
+        }
         pipelineLock.lock()
         let giveUp = failing.configuration.codec == VideoStreamConfiguration.hevcCodec
             && !hevcEncoderFailedStorage
@@ -681,6 +738,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         let pointsWide = bootstrapCanvas.pointsWide
         let pointsHigh = bootstrapCanvas.pointsHigh
         let mm = VirtualCanvasSizing.physicalSizeInMillimeters(for: canvas)
+        let wantHDR = shouldUseHDR(
+            for: info,
+            codec: preferredCodec(for: info, source: PixelSize(width: canvas.pixelsWide, height: canvas.pixelsHigh)))
 
         // USB sessions can start before lockdown resolves the device name —
         // fall back to the kind from the hello rather than the generic label.
@@ -748,6 +808,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     return VirtualDisplay(name: displayName,
                                           pointsWide: pointsWide, pointsHigh: pointsHigh,
                                           scale: bootstrapCanvas.scale,
+                                          hdr: wantHDR,
                                           descriptorMaxPixelsPerAxis: canvasPlan.descriptorMaxPixelsPerAxis,
                                           sizeInMillimeters: mm,
                                           serialNum: serial &+ totalOffset,
@@ -1027,6 +1088,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         try ensureActiveDisplay(vd)
 
         let canvas = desktopCanvas(for: info)
+        let wantHDR = shouldUseHDR(
+            for: info,
+            codec: preferredCodec(for: info, source: PixelSize(width: canvas.pixelsWide, height: canvas.pixelsHigh)))
+        if vd.hdr != wantHDR {
+            Log.info("virtual display \(vd.displayID) dynamic range changed (was \(vd.hdr ? "HDR" : "SDR"), want \(wantHDR ? "HDR" : "SDR")) — rebuilding display")
+            return false
+        }
         let scale = canvas.scale
         let pointsWide = canvas.pointsWide
         let pointsHigh = canvas.pointsHigh
@@ -1289,13 +1357,14 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // the desktop; presets keep scaling from the desktop as the receiver
         // presents it (#322).
         let presentable = info.facts.pixels
-        func select(_ codec: String) throws -> VideoStreamConfiguration {
+        func select(_ codec: String, hdr: Bool) throws -> VideoStreamConfiguration {
             mode.usesVirtualDisplay
                 ? try VideoStreamConfiguration.makeForCanvas(
                     source,
                     panel: desktopPlan(for: info).streamReference,
                     quality: quality,
                     codec: codec,
+                    hdr: hdr,
                     legacyCeiling: legacyCeiling,
                     receiverCapabilities: info.videoCaps,
                     displayMaxFrameRate: info.displayMaxFrameRate,
@@ -1304,54 +1373,66 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                     source: source,
                     quality: quality,
                     codec: codec,
+                    hdr: hdr,
                     legacyCeiling: legacyCeiling,
                     receiverCapabilities: info.videoCaps,
                     displayMaxFrameRate: info.displayMaxFrameRate,
                     presentable: presentable)
         }
-        var selected = try select(preferredCodec(for: info, source: source))
+        let codec = preferredCodec(for: info, source: source)
+        let displaySupportsEDR = if mode == .mirror {
+            await MainActor.run { VirtualDisplay.displaySupportsEDR(display.displayID) }
+        } else {
+            virtualDisplay?.hdr ?? false
+        }
+        let useHDR = shouldUseHDR(for: info, codec: codec) && displaySupportsEDR
+        var selected = try select(codec, hdr: useHDR)
         var pixelsWide = selected.encodedSize.width
         var pixelsHigh = selected.encodedSize.height
         let sourceDescription = "\(sourcePixelsWide)x\(sourcePixelsHigh)"
-        Log.info("stream selected: \(selected.codec.uppercased()) \(pixelsWide)x\(pixelsHigh) @\(selected.framesPerSecond)fps from \(sourceDescription) quality=\(quality.rawValue)")
+        Log.info("stream selected: \(selected.codec.uppercased())\(selected.hdr ? " HDR" : "") \(pixelsWide)x\(pixelsHigh) @\(selected.framesPerSecond)fps from \(sourceDescription) quality=\(quality.rawValue)")
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
-
-        let config = SCStreamConfiguration()
-        config.width = pixelsWide
-        config.height = pixelsHigh
-        // Ask for 120 even though the virtual display is 60Hz: requesting
-        // exactly 1/60 makes SCK's rate limiter skip frames that arrive a
-        // hair early (beat frequency) — measured ~51fps instead of 60.
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
-        // 420v matches the encoder's native input — skips a BGRA→YUV conversion
-        // inside VideoToolbox. (`-pixfmt bgra` reverts for A/B testing.)
-        config.pixelFormat = UserDefaults.standard.string(forKey: "pixfmt") == "bgra"
-            ? kCVPixelFormatType_32BGRA
-            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        // One buffer is held permanently (keyframe replay) and one sits in
-        // the encoder for ~13ms — headroom prevents SCK starvation drops.
-        config.queueDepth = 8
-        config.showsCursor = !localCursor
+        var config = makeStreamConfiguration(for: selected)
 
         try Task.checkCancellation()
         guard !stopped else { throw CancellationError() }
         invalidateCapturePipeline(discardingLastFrame: true)
         let generation = captureGenerationNow
-        let ownEncoder: VideoEncoder
+        var ownEncoder: VideoEncoder
         do {
             ownEncoder = try setupEncoder(selected)
+        } catch where selected.hdr {
+            Log.info("HEVC HDR encoder failed (\(error.localizedDescription)); falling back to SDR")
+            hdrFailed = true
+            if mode.usesVirtualDisplay { scheduleCanvasRebuild() }
+            selected = try select(selected.codec, hdr: false)
+            pixelsWide = selected.encodedSize.width
+            pixelsHigh = selected.encodedSize.height
+            config = makeStreamConfiguration(for: selected)
+            do {
+                ownEncoder = try setupEncoder(selected)
+            } catch where selected.codec == VideoStreamConfiguration.hevcCodec {
+                Log.info("HEVC encoder failed (\(error.localizedDescription)); falling back to H.264")
+                hevcEncoderFailed = true
+                if mode.usesVirtualDisplay { scheduleCanvasRebuild() }
+                selected = try select(VideoStreamConfiguration.h264Codec, hdr: false)
+                pixelsWide = selected.encodedSize.width
+                pixelsHigh = selected.encodedSize.height
+                config = makeStreamConfiguration(for: selected)
+                Log.info("stream selected: H264 \(pixelsWide)x\(pixelsHigh) @\(selected.framesPerSecond)fps from \(sourceDescription) quality=\(quality.rawValue)")
+                ownEncoder = try setupEncoder(selected)
+            }
         } catch where selected.codec == VideoStreamConfiguration.hevcCodec {
             // Never strand a session on HEVC: fall back to H.264 now, and
             // resize the canvas for H.264 (scheduleCanvasRebuild).
             Log.info("HEVC encoder failed (\(error.localizedDescription)); falling back to H.264")
             hevcEncoderFailed = true
             if mode.usesVirtualDisplay { scheduleCanvasRebuild() }
-            selected = try select(VideoStreamConfiguration.h264Codec)
+            selected = try select(VideoStreamConfiguration.h264Codec, hdr: false)
             pixelsWide = selected.encodedSize.width
             pixelsHigh = selected.encodedSize.height
-            config.width = pixelsWide
-            config.height = pixelsHigh
+            config = makeStreamConfiguration(for: selected)
             Log.info("stream selected: H264 \(pixelsWide)x\(pixelsHigh) @\(selected.framesPerSecond)fps from \(sourceDescription) quality=\(quality.rawValue)")
             ownEncoder = try setupEncoder(selected)
         }
@@ -1364,11 +1445,35 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             self?.sendStreamConfiguration(chosen)
         }
 
-        let stream = SCStream(filter: filter, configuration: config, delegate: self)
+        var stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             self.stream = stream
             try await stream.startCapture()
+        } catch where chosen.hdr {
+            if self.stream === stream { self.stream = nil }
+            encoderReference.invalidate(ifCurrent: ownEncoder)
+            Log.info("HDR capture failed (\(error.localizedDescription)); falling back to SDR")
+            hdrFailed = true
+            if mode.usesVirtualDisplay { scheduleCanvasRebuild() }
+            let sdrSelected = try select(chosen.codec, hdr: false)
+            config = makeStreamConfiguration(for: sdrSelected)
+            ownEncoder = try setupEncoder(sdrSelected)
+            setActiveStreamConfiguration(sdrSelected)
+            queue.async { [weak self] in
+                guard self?.activeStreamConfigurationSnapshot == sdrSelected else { return }
+                self?.sendStreamConfiguration(sdrSelected)
+            }
+            stream = SCStream(filter: filter, configuration: config, delegate: self)
+            do {
+                try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+                self.stream = stream
+                try await stream.startCapture()
+            } catch {
+                if self.stream === stream { self.stream = nil }
+                encoderReference.invalidate(ifCurrent: ownEncoder)
+                throw error
+            }
         } catch {
             // Don't hold the new encoder (and its ~170 MB) for a capture that
             // never started, unless an overlapping start already replaced it.
@@ -2788,13 +2893,41 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         return created
     }
 
+    private func makeStreamConfiguration(for selected: VideoStreamConfiguration) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        config.width = selected.encodedSize.width
+        config.height = selected.encodedSize.height
+        // Ask for 120 even though the virtual display is 60Hz: requesting
+        // exactly 1/60 makes SCK's rate limiter skip frames that arrive a
+        // hair early (beat frequency) — measured ~51fps instead of 60.
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 120)
+        if selected.hdr, #available(macOS 15.0, *) {
+            config.captureDynamicRange = .hdrCanonicalDisplay
+            config.colorSpaceName = CGColorSpace.itur_2100_PQ
+            config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
+            config.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        } else {
+            // 420v matches the encoder's native input — skips a BGRA→YUV conversion
+            // inside VideoToolbox. (`-pixfmt bgra` reverts for A/B testing.)
+            config.pixelFormat = UserDefaults.standard.string(forKey: "pixfmt") == "bgra"
+                ? kCVPixelFormatType_32BGRA
+                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
+        // One buffer is held permanently (keyframe replay) and one sits in
+        // the encoder for ~13ms — headroom prevents SCK starvation drops.
+        config.queueDepth = 8
+        config.showsCursor = !localCursor
+        return config
+    }
+
     /// The log line that says what a stream is encoded with. Support reads
     /// it in a user's log, and an A/B of two builds compares it.
     static func encoderReadyLine(_ configuration: VideoStreamConfiguration, bitrate: Int,
                                  quality: StreamQuality,
                                  rateControl: VideoEncoder.RateControl) -> String {
         let size = configuration.encodedSize
-        return "encoder ready: \(size.width)x\(size.height) \(configuration.codec.uppercased()) \(bitrate / 1_000_000)Mbps @\(configuration.framesPerSecond)fps quality=\(quality.rawValue) lowLatencyRC=\(rateControl == .lowLatency)\(rateControl == .standardAfterFallback ? " (fallback)" : "")"
+        let codecLabel = "\(configuration.codec.uppercased())\(configuration.hdr ? " HDR" : "")"
+        return "encoder ready: \(size.width)x\(size.height) \(codecLabel) \(bitrate / 1_000_000)Mbps @\(configuration.framesPerSecond)fps quality=\(quality.rawValue) lowLatencyRC=\(rateControl == .lowLatency)\(rateControl == .standardAfterFallback ? " (fallback)" : "")"
     }
 
     // MARK: - Capture callback
@@ -3089,13 +3222,16 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// unknown control type and continue decoding the unchanged H.264 stream.
     private func sendStreamConfiguration(_ configuration: VideoStreamConfiguration,
                                          on readyConnection: NWConnection? = nil) {
-        let selected: [String: Any] = [
+        var selected: [String: Any] = [
             "type": WireMessage.streamConfig,
             "codec": configuration.codec,
             "width": configuration.encodedSize.width,
             "height": configuration.encodedSize.height,
             "framesPerSecond": configuration.framesPerSecond,
         ]
+        if configuration.hdr {
+            selected["hdr"] = true
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: selected),
               let json = String(data: data, encoding: .utf8) else { return }
         if let readyConnection {
@@ -3263,6 +3399,7 @@ extension MacSender {
     }
 
     var hevcEncoderFailedForTesting: Bool { hevcEncoderFailed }
+    var hdrFailedForTesting: Bool { hdrFailed }
 
     func discardPipelineForTesting(ofCancelledStartWith ownEncoder: VideoEncoder) {
         discardPipeline(ofCancelledStartWith: ownEncoder)

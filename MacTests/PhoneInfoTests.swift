@@ -58,4 +58,18 @@ final class PhoneInfoTests: XCTestCase {
             XCTAssertEqual(info.facts, info.legacyFacts, panel)
         }
     }
+
+    func testVideoCapsParsesOptionalHDRFlag() throws {
+        let info = try hello(
+            "{\(legacy),\"videoCaps\":["
+            + #"{"codec":"h264","maxFrameRate":60},"#
+            + #"{"codec":"hevc","maxWidth":2388,"maxHeight":2388,"maxFrameRate":60,"hdr":true},"#
+            + #"{"codec":"hevc","maxWidth":1920,"maxHeight":1920,"maxFrameRate":60}"#
+            + "]}")
+        let caps = try XCTUnwrap(info.videoCaps)
+        XCTAssertEqual(caps.count, 3)
+        XCTAssertNil(caps[0].hdr)
+        XCTAssertEqual(caps[1].hdr, true)
+        XCTAssertNil(caps[2].hdr)
+    }
 }

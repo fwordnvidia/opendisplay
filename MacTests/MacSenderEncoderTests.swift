@@ -204,6 +204,24 @@ final class MacSenderEncoderTests: XCTestCase {
         XCTAssertEqual(logged.lines(withPrefix: "HEVC encoder failed").count, 1)
     }
 
+    func testAnHEVCHDREncoderFailingThirtyFramesInARowFallsBackToSDRBeforeDisablingHEVC() throws {
+        let hevcHDR = VideoStreamConfiguration(
+            codec: VideoStreamConfiguration.hevcCodec,
+            encodedSize: PixelSize(width: 640, height: 360),
+            bitrate: 6_000_000, framesPerSecond: 60, hdr: true)
+        try EncoderTestMachine.requireHardwareEncoder(for: hevcHDR)
+        let encoder = try sender.setupEncoderForTesting(hevcHDR)
+        let frame = try buffer()
+        VTCompressionSessionInvalidate(encoder.sessionForTesting)
+
+        submit(frame, times: VideoEncoder.persistentFailureThreshold)
+
+        XCTAssertTrue(sender.hdrFailedForTesting)
+        XCTAssertFalse(sender.hevcEncoderFailedForTesting)
+        XCTAssertEqual(logged.lines(withPrefix: "HEVC HDR encoder failed"),
+                       ["HEVC HDR encoder failed 30 frames in a row; switching to SDR"])
+    }
+
     /// There is nothing below H.264 to switch to.
     func testAnH264EncoderFailingThirtyFramesInARowChangesNothing() throws {
         let encoder = try sender.setupEncoderForTesting(configuration())
@@ -271,6 +289,13 @@ final class MacSenderEncoderTests: XCTestCase {
             MacSender.encoderReadyLine(legacy, bitrate: 18_000_000, quality: .best,
                                        rateControl: .standardAfterFallback),
             "encoder ready: 4096x2304 H264 18Mbps @55fps quality=best lowLatencyRC=false (fallback)")
+
+        let hdr = VideoStreamConfiguration(codec: VideoStreamConfiguration.hevcCodec,
+                                           encodedSize: PixelSize(width: 2388, height: 1668),
+                                           bitrate: 18_000_000, framesPerSecond: 60, hdr: true)
+        XCTAssertEqual(
+            MacSender.encoderReadyLine(hdr, bitrate: 18_000_000, quality: .best, rateControl: .lowLatency),
+            "encoder ready: 2388x1668 HEVC HDR 18Mbps @60fps quality=best lowLatencyRC=true")
     }
 
     // MARK: - Helpers

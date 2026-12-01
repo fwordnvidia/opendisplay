@@ -64,6 +64,123 @@ final class VideoEncoderTests: XCTestCase {
                        PixelSize(width: 640, height: 360))
     }
 
+    func testHEVC10BitHDR10HardwareEncodeAndDecodeLoopback() throws {
+        #if !arch(arm64)
+        throw EncoderTestMachine.cannotRun("10-bit HEVC HDR encode requires Apple silicon")
+        #else
+        let hdrConfig = VideoStreamConfiguration(
+            codec: VideoStreamConfiguration.hevcCodec,
+            encodedSize: PixelSize(width: 640, height: 360),
+            bitrate: 18_000_000, framesPerSecond: 60, hdr: true)
+        guard VideoEncoder.canEncodeHEVC10Bit(hdrConfig.encodedSize) else {
+            throw EncoderTestMachine.cannotRun("hardware 10-bit HEVC encoder unavailable")
+        }
+        let encoder = try makeEncoder(hdrConfig)
+        defer { encoder.invalidate() }
+
+        let inputBuffer = try buffer10BitPQ(size: hdrConfig.encodedSize)
+        let frame = try encodeAndWait(encoder, inputBuffer, at: 0).get()
+
+        let nalUnits = units(frame.data)
+        let types = hevcUnitTypes(frame.data)
+        XCTAssertEqual(Array(types.prefix(3)), [32, 33, 34], "VPS, SPS, PPS")
+
+        let sets = Array(nalUnits.prefix(3))
+        let pointers: [UnsafePointer<UInt8>] = sets.map { set in
+            let copy = UnsafeMutablePointer<UInt8>.allocate(capacity: set.count)
+            copy.initialize(from: set, count: set.count)
+            return UnsafePointer(copy)
+        }
+        defer { pointers.forEach { $0.deallocate() } }
+        let sizes = sets.map(\.count)
+        let hdrExtensions: [CFString: Any] = [
+            kCMFormatDescriptionExtension_ColorPrimaries: kCMFormatDescriptionColorPrimaries_ITU_R_2020,
+            kCMFormatDescriptionExtension_TransferFunction: kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ,
+            kCMFormatDescriptionExtension_YCbCrMatrix: kCMFormatDescriptionYCbCrMatrix_ITU_R_2020,
+            kCMFormatDescriptionExtension_MasteringDisplayColorVolume: HDR10Metadata.masteringDisplayColorVolume as CFData,
+        ]
+        var format: CMFormatDescription?
+        let fmtStatus = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+            allocator: nil, parameterSetCount: sets.count,
+            parameterSetPointers: pointers, parameterSetSizes: sizes,
+            nalUnitHeaderLength: 4, extensions: hdrExtensions as CFDictionary,
+            formatDescriptionOut: &format)
+        XCTAssertEqual(fmtStatus, noErr)
+        let fmt = try XCTUnwrap(format)
+        let dims = CMVideoFormatDescriptionGetDimensions(fmt)
+        XCTAssertEqual(Int(dims.width), 640)
+        XCTAssertEqual(Int(dims.height), 360)
+        XCTAssertEqual(
+            CMFormatDescriptionGetExtension(fmt, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String,
+            kCMFormatDescriptionColorPrimaries_ITU_R_2020 as String)
+        XCTAssertEqual(
+            CMFormatDescriptionGetExtension(fmt, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String,
+            kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ as String)
+        XCTAssertEqual(
+            CMFormatDescriptionGetExtension(fmt, extensionKey: kCMFormatDescriptionExtension_YCbCrMatrix) as? String,
+            kCMFormatDescriptionYCbCrMatrix_ITU_R_2020 as String)
+
+        // Decode loopback via VideoToolbox into 10-bit 4:2:0 (P010 / x420).
+        let vcl = nalUnits.dropFirst(3)
+        var avcc = Data()
+        for nalu in vcl {
+            var len = UInt32(nalu.count).bigEndian
+            withUnsafeBytes(of: &len) { avcc.append(contentsOf: $0) }
+            avcc.append(contentsOf: nalu)
+        }
+        var blockBuffer: CMBlockBuffer?
+        XCTAssertEqual(CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: avcc.count,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+            offsetToData: 0, dataLength: avcc.count, flags: 0,
+            blockBufferOut: &blockBuffer), noErr)
+        let block = try XCTUnwrap(blockBuffer)
+        XCTAssertEqual(avcc.withUnsafeBytes { raw in
+            CMBlockBufferReplaceDataBytes(
+                with: raw.baseAddress!, blockBuffer: block,
+                offsetIntoDestination: 0, dataLength: avcc.count)
+        }, noErr)
+        var sample: CMSampleBuffer?
+        var sampleSize = [avcc.count]
+        XCTAssertEqual(CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: fmt,
+            sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil,
+            sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sample), noErr)
+        let sampleBuffer = try XCTUnwrap(sample)
+
+        var session: VTDecompressionSession?
+        let outAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        ]
+        XCTAssertEqual(VTDecompressionSessionCreate(
+            allocator: nil, formatDescription: fmt, decoderSpecification: nil,
+            imageBufferAttributes: outAttrs as CFDictionary, outputCallback: nil,
+            decompressionSessionOut: &session), noErr)
+        let dec = try XCTUnwrap(session)
+        defer { VTDecompressionSessionInvalidate(dec) }
+
+        var decodedFormat: OSType = 0
+        var decodedWidth = 0
+        var decodedHeight = 0
+        var decodeErr: OSStatus = -1
+        let status = VTDecompressionSessionDecodeFrame(
+            dec, sampleBuffer: sampleBuffer, flags: [], infoFlagsOut: nil) { st, _, imageBuffer, _, _ in
+            decodeErr = st
+            if let imageBuffer {
+                decodedFormat = CVPixelBufferGetPixelFormatType(imageBuffer)
+                decodedWidth = CVPixelBufferGetWidth(imageBuffer)
+                decodedHeight = CVPixelBufferGetHeight(imageBuffer)
+            }
+        }
+        XCTAssertEqual(status, noErr)
+        XCTAssertEqual(decodeErr, noErr)
+        XCTAssertEqual(decodedFormat, kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        XCTAssertEqual(decodedWidth, 640)
+        XCTAssertEqual(decodedHeight, 360)
+        #endif
+    }
+
     /// No periodic keyframes: after the first, a frame is a keyframe only
     /// when the sender asks (reconnect, a receiver that lost sync, a blank).
     func testAfterTheFirstOnlyAForcedFrameIsAKeyframe() throws {
@@ -859,6 +976,28 @@ final class VideoEncoderTests: XCTestCase {
                 let value = plane == 0 ? Int32(shade &+ UInt8(truncatingIfNeeded: row / 4)) : 128
                 memset(base + row * stride, value, stride)
             }
+        }
+        return pixelBuffer
+    }
+
+    private func buffer10BitPQ(size: PixelSize) throws -> CVPixelBuffer {
+        var created: CVPixelBuffer?
+        CVPixelBufferCreate(nil, size.width, size.height,
+                            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+                            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &created)
+        let pixelBuffer = try XCTUnwrap(created)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey,
+                              kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey,
+                              kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
+        CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey,
+                              kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+        CVPixelBufferLockBaseAddress(pixelBuffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+        for plane in 0..<CVPixelBufferGetPlaneCount(pixelBuffer) {
+            guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, plane) else { continue }
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, plane)
+            memset(base, plane == 0 ? 0x20 : 0x80, stride * CVPixelBufferGetHeightOfPlane(pixelBuffer, plane))
         }
         return pixelBuffer
     }

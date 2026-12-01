@@ -57,6 +57,7 @@ final class ReceiverController: ObservableObject {
         //
         // Both are landscape limits; `announcePanel` swaps them for a portrait
         // panel (PROTOCOL.md 6.5), so a rotated 5K is not shrunk (#324).
+        let initialHDR = Self.screenSupportsHDR(NSScreen.screens.first)
         let receiver = StreamReceiver(displayLayer: AVSampleBufferDisplayLayer(),
                                       deviceKind: "Mac",
                                       fallbackServiceName: fallbackName,
@@ -64,7 +65,8 @@ final class ReceiverController: ObservableObject {
                                       maxEncodeHigh: Self.h264Limit.height,
                                       hevcCapability: Self.hevcLimit.map {
                                           VideoCapability(codec: "hevc", maxWidth: $0.width,
-                                                          maxHeight: $0.height, maxFrameRate: 60)
+                                                          maxHeight: $0.height, maxFrameRate: 60,
+                                                          hdr: initialHDR ? true : nil)
                                       })
         let saved = UserDefaults.standard.string(forKey: "receiverName")
         receiver.serviceName = (saved?.isEmpty == false) ? saved! : fallbackName
@@ -229,16 +231,25 @@ final class ReceiverController: ObservableObject {
             portrait ? PanelSize(width: size.height, height: size.width) : size
         }
         let h264 = oriented(Self.h264Limit)
+        let supportsHDR = Self.screenSupportsHDR(screen)
         let limitsChanged = receiver.setDecodeLimits(
             maxEncodeWide: h264.width, maxEncodeHigh: h264.height,
             hevc: Self.hevcLimit.map(oriented).map {
                 VideoCapability(codec: "hevc", maxWidth: $0.width, maxHeight: $0.height,
-                                maxFrameRate: 60)
+                                maxFrameRate: 60, hdr: supportsHDR ? true : nil)
             })
         receiver.setPanel(pixelsWide: Int(screen.frame.width * legacyScale),
                           pixelsHigh: Int(height * legacyScale),
                           scale: Double(legacyScale),
                           panel: panel, limitsChanged: limitsChanged)
+    }
+
+    private static func screenSupportsHDR(_ screen: NSScreen?) -> Bool {
+        var supportsHDR = (screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0) > 1.0
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "forceHDROffer") { supportsHDR = true }
+        #endif
+        return supportsHDR
     }
 
     /// Landscape decode limits; see `start`.
