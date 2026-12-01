@@ -261,4 +261,32 @@ enum DisplayArrangement {
     }
 
     private static func key(_ device: String) -> String { "displayOrigin.\(device)" }
+
+    /// Computes atomic display origins that move `targetID` to `(0, 0)` (macOS
+    /// Main Display) while preserving all displays' relative positions without
+    /// overlap or gaps. Returns `[]` when `targetID` is missing or already
+    /// uniquely at `(0, 0)`.
+    static func shiftedOriginsToMakePrimary(
+        targetID: CGDirectDisplayID,
+        displays: [(id: CGDirectDisplayID, bounds: CGRect)]
+    ) -> [(id: CGDirectDisplayID, origin: CGPoint)] {
+        guard let target = displays.first(where: { $0.id == targetID }) else { return [] }
+        let dx = -target.bounds.origin.x
+        let dy = -target.bounds.origin.y
+        if dx == 0, dy == 0 {
+            let conflicting = displays.contains { $0.id != targetID && $0.bounds.origin == .zero }
+            guard conflicting else { return [] }
+            var nextX = target.bounds.width
+            return displays.map { entry in
+                if entry.id == targetID { return (entry.id, .zero) }
+                let origin = CGPoint(x: nextX, y: 0)
+                nextX += entry.bounds.width
+                return (entry.id, origin)
+            }
+        }
+        return displays.map { entry in
+            if entry.id == targetID { return (entry.id, .zero) }
+            return (entry.id, CGPoint(x: entry.bounds.origin.x + dx, y: entry.bounds.origin.y + dy))
+        }
+    }
 }

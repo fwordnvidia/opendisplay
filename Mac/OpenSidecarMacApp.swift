@@ -221,8 +221,10 @@ final class SenderController: ObservableObject {
     // (debugging escape hatch, e.g. an iproxy or SSH tunnel).
     @Published var host = UserDefaults.standard.string(forKey: "host") ?? "127.0.0.1"
     @Published var port = UserDefaults.standard.string(forKey: "port") ?? "9000"
-    // `-mode mirror` / `-mode extend` launch argument also works.
-    @Published var mode = CaptureMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .extend
+    // `-mode mirror` / `-mode extend` / `-mode primary` launch argument also works.
+    @Published var mode = CaptureMode(rawValue: UserDefaults.standard.string(forKey: "mode") ?? "") ?? .extend {
+        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "mode") }
+    }
     @Published var quality = StreamQuality(rawValue: UserDefaults.standard.string(forKey: "quality") ?? "") ?? .best {
         didSet { UserDefaults.standard.set(quality.rawValue, forKey: "quality") }
     }
@@ -1089,12 +1091,20 @@ struct ContentView: View {
                     }
                 }
 
-                Picker("Mode", selection: $controller.mode) {
-                    Text("Extend").tag(CaptureMode.extend)
-                    Text("Mirror").tag(CaptureMode.mirror)
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker("Mode", selection: $controller.mode) {
+                        Text("Main").tag(CaptureMode.primary)
+                        Text("Extend").tag(CaptureMode.extend)
+                        Text("Mirror").tag(CaptureMode.mirror)
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: controller.mode) { controller.restartAll() }
+                    if controller.mode == .primary {
+                        Text("Sets the connected display as your Mac's Main Display (moves Dock, menu bar, and windows onto it, and restores automatically on disconnect).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .onChange(of: controller.mode) { controller.restartAll() }
 
                 VStack(alignment: .leading, spacing: 4) {
                     Picker("Quality", selection: $controller.quality) {

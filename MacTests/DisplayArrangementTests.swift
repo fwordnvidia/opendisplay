@@ -201,4 +201,67 @@ final class DisplayArrangementTests: XCTestCase {
 
         XCTAssertEqual(target, CGPoint(x: -933, y: 345))
     }
+
+    func testShiftedOriginsToMakePrimaryMovesRightDisplayToOriginAndShiftsOldMainLeft() {
+        let displays: [(id: CGDirectDisplayID, bounds: CGRect)] = [
+            (1, CGRect(x: 0, y: 0, width: 1194, height: 834)),
+            (2, CGRect(x: 1194, y: 0, width: 1194, height: 834)),
+        ]
+
+        let updates = DisplayArrangement.shiftedOriginsToMakePrimary(targetID: 2, displays: displays)
+
+        XCTAssertEqual(updates.count, 2)
+        XCTAssertEqual(updates[0].id, 1)
+        XCTAssertEqual(updates[0].origin, CGPoint(x: -1194, y: 0))
+        XCTAssertEqual(updates[1].id, 2)
+        XCTAssertEqual(updates[1].origin, .zero)
+    }
+
+    func testShiftedOriginsToMakePrimaryPreservesThreeDisplayRelativeLayout() {
+        let displays: [(id: CGDirectDisplayID, bounds: CGRect)] = [
+            (10, CGRect(x: -1000, y: 100, width: 1000, height: 800)),
+            (20, CGRect(x: 0, y: 0, width: 1440, height: 900)),
+            (30, CGRect(x: 1440, y: -120, width: 1194, height: 834)),
+        ]
+
+        let updates = DisplayArrangement.shiftedOriginsToMakePrimary(targetID: 30, displays: displays)
+
+        XCTAssertEqual(updates.count, 3)
+        XCTAssertEqual(updates[0].origin, CGPoint(x: -2440, y: 220))
+        XCTAssertEqual(updates[1].origin, CGPoint(x: -1440, y: 120))
+        XCTAssertEqual(updates[2].origin, .zero)
+    }
+
+    func testShiftedOriginsToMakePrimaryNoOpsWhenAlreadyUniquelyAtOrigin() {
+        let displays: [(id: CGDirectDisplayID, bounds: CGRect)] = [
+            (1, CGRect(x: 0, y: 0, width: 1194, height: 834)),
+            (2, CGRect(x: 1194, y: 0, width: 1194, height: 834)),
+        ]
+
+        let updates = DisplayArrangement.shiftedOriginsToMakePrimary(targetID: 1, displays: displays)
+
+        XCTAssertTrue(updates.isEmpty)
+    }
+
+    func testShiftedOriginsToMakePrimaryResolvesDegenerateSharedOrigin() {
+        let displays: [(id: CGDirectDisplayID, bounds: CGRect)] = [
+            (1, CGRect(x: 0, y: 0, width: 1194, height: 834)),
+            (2, CGRect(x: 0, y: 0, width: 1194, height: 834)),
+        ]
+
+        let updates = DisplayArrangement.shiftedOriginsToMakePrimary(targetID: 2, displays: displays)
+
+        XCTAssertEqual(updates.count, 2)
+        XCTAssertEqual(updates[0].id, 1)
+        XCTAssertEqual(updates[0].origin, CGPoint(x: 1194, y: 0))
+        XCTAssertEqual(updates[1].id, 2)
+        XCTAssertEqual(updates[1].origin, .zero)
+    }
+
+    func testCaptureModePrimaryUsesVirtualDisplayAndParsesRawValue() {
+        XCTAssertEqual(CaptureMode(rawValue: "primary"), .primary)
+        XCTAssertTrue(CaptureMode.primary.usesVirtualDisplay)
+        XCTAssertTrue(CaptureMode.extend.usesVirtualDisplay)
+        XCTAssertFalse(CaptureMode.mirror.usesVirtualDisplay)
+    }
 }

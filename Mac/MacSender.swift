@@ -21,6 +21,15 @@ import AppKit
 enum CaptureMode: String {
     case mirror   // main display (Milestone 1)
     case extend   // virtual display (Milestone 2)
+    case primary  // virtual display promoted to macOS Main Display
+
+    /// True for modes backed by an OpenDisplay virtual display.
+    var usesVirtualDisplay: Bool {
+        switch self {
+        case .extend, .primary: return true
+        case .mirror: return false
+        }
+    }
 }
 
 /// How the sender reaches the receiver. Reconnects re-dial from scratch, so
@@ -429,7 +438,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                    sourcePixelsWide: pixelsW, sourcePixelsHigh: pixelsH,
                                    receiver: info)
 
-        case .extend:
+        case .extend, .primary:
             // awaitingWake is queue-confined — read it there before surfacing.
             queue.async { [weak self] in
                 guard let self else { return }
@@ -530,7 +539,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         guard DisplaySizeStore.load(key: key) != size else { return }
         DisplaySizeStore.save(size, key: key)
         Log.info("display size set to \(size.rawValue) for \(key)")
-        guard mode == .extend else { return }
+        guard mode.usesVirtualDisplay else { return }
         scheduleCanvasRebuild()
     }
 
@@ -538,7 +547,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// caption describes the size, not the quality setting). Empty when
     /// mirroring: the desktop is this Mac's own display there.
     func displaySizeOutcomes(for info: PhoneInfo) -> [DisplaySizeOutcome] {
-        guard mode == .extend else { return [] }
+        guard mode.usesVirtualDisplay else { return [] }
         return DisplaySize.allCases.map { choice in
             var plan = DesktopPolicy.plan(facts: info.facts, choice: choice)
             if isRefused(plan.desktop) {
@@ -726,9 +735,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 // resurrect the very zombie this retry exists to avoid. (Mirrors the
                 // `if stopped` checks in the permission-poll loops above.)
                 if stopped { return }
+                let preferPrimary = self.mode == .primary
                 let make: @MainActor () -> VirtualDisplay? = {
                     guard !self.stopped else { return nil }
-                    let restoreOrigin = DisplayArrangement.origin(for: sizeInPoints, device: arrangementKey)
+                    let restoreOrigin = preferPrimary
+                        ? nil
+                        : DisplayArrangement.origin(for: sizeInPoints, device: arrangementKey)
                     // The productID moves with the serial: field data in #206
                     // suggests some macOS versions key the hostile state on
                     // the product, not the serial — bumping both escapes
@@ -740,8 +752,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                           sizeInMillimeters: mm,
                                           serialNum: serial &+ totalOffset,
                                           productID: 0x4F53 &+ totalOffset,
+                                          preferPrimary: preferPrimary,
                                           restoreOrigin: restoreOrigin,
-                                          onOriginChange: { origin, currentSize in
+                                          onOriginChange: preferPrimary ? nil : { origin, currentSize in
                                               DisplayArrangement.save(origin: origin, size: currentSize,
                                                                       device: arrangementKey)
                                           })
@@ -835,6 +848,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         try ensureActiveDisplay(vd)
+        if mode == .primary {
+            await MainActor.run { vd.promoteToPrimaryIfNeeded() }
+        }
         inputInjector = InputInjector(displayID: vd.displayID)
         try await startCapture(display: captureDisplay,
                                sourcePixelsWide: vd.pixelsWide,
@@ -929,7 +945,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                         sourcePixelsWide: displayMode?.pixelWidth ?? display.width,
                         sourcePixelsHigh: displayMode?.pixelHeight ?? display.height,
                         receiver: target)
-                case .extend:
+                case .extend, .primary:
                     if try await resizeExistingDisplay(for: target) {
                         // The display identity survived, so WindowServer has no
                         // reason to migrate this device's windows to a sibling.
@@ -996,7 +1012,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             || old.facts.pixels != new.facts.pixels
         // The derived desktop, not the raw fields: a hello that changes
         // nothing the policy reads keeps the display as it is.
-        let desktopChanged = mode == .extend
+        let desktopChanged = mode.usesVirtualDisplay
             && desktopPlan(for: old) != desktopPlan(for: new)
         return receiverConstraintsChanged || desktopChanged
     }
@@ -1114,8 +1130,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     private func resizeInPlace(_ vd: VirtualDisplay, pointsWide: Int, pointsHigh: Int,
                                scale: Int? = nil, arrangementKey: String) async -> Bool {
         guard !stopped, virtualDisplay === vd else { return false }
-        let origin = DisplayArrangement.origin(for: CGSize(width: pointsWide, height: pointsHigh),
-                                               device: arrangementKey, resizing: vd.displayID)
+        let origin = mode == .primary
+            ? nil
+            : DisplayArrangement.origin(for: CGSize(width: pointsWide, height: pointsHigh),
+                                        device: arrangementKey, resizing: vd.displayID)
         return await vd.resize(pointsWide: pointsWide, pointsHigh: pointsHigh, scale: scale,
                                movingTo: origin,
                                stillCurrent: { !self.stopped && self.virtualDisplay === vd })
@@ -1150,7 +1168,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         var current: VirtualDisplay? = make()
         guard let id = current?.displayID, let clash = await DisplayUnits.clash(for: id) else { return current }
         let held = Self.live.allObjects
-            .filter { $0 !== self && !$0.stopped && $0.mode == .extend }
+            .filter { $0 !== self && !$0.stopped && $0.mode.usesVirtualDisplay }
             .compactMap { sender -> (sender: MacSender, unit: UInt32, display: CGDirectDisplayID)? in
                 guard let displayID = sender.virtualDisplay?.displayID else { return nil }
                 let unit = CGDisplayUnitNumber(displayID)
@@ -1272,7 +1290,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // presents it (#322).
         let presentable = info.facts.pixels
         func select(_ codec: String) throws -> VideoStreamConfiguration {
-            mode == .extend
+            mode.usesVirtualDisplay
                 ? try VideoStreamConfiguration.makeForCanvas(
                     source,
                     panel: desktopPlan(for: info).streamReference,
@@ -1328,7 +1346,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             // resize the canvas for H.264 (scheduleCanvasRebuild).
             Log.info("HEVC encoder failed (\(error.localizedDescription)); falling back to H.264")
             hevcEncoderFailed = true
-            if mode == .extend { scheduleCanvasRebuild() }
+            if mode.usesVirtualDisplay { scheduleCanvasRebuild() }
             selected = try select(VideoStreamConfiguration.h264Codec)
             pixelsWide = selected.encodedSize.width
             pixelsHigh = selected.encodedSize.height
@@ -1383,7 +1401,13 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         Log.info("capture started: \(pixelsWide)x\(pixelsHigh) display \(display.displayID) generation \(generation) mode \(mode.rawValue) localCursor=\(localCursor)")
         let kind = lastHello?.kind ?? "device"
-        await status("\(mode == .extend ? "Extending to" : "Mirroring to") \(kind) (\(pixelsWide)×\(pixelsHigh))")
+        let action: String
+        switch mode {
+        case .mirror: action = "Mirroring to"
+        case .extend: action = "Extending to"
+        case .primary: action = "Main display on"
+        }
+        await status("\(action) \(kind) (\(pixelsWide)×\(pixelsHigh))")
     }
 
     /// What a start that was cancelled after its capture began takes down
@@ -1554,7 +1578,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         Task { await status("Capture stopped: \(error.localizedDescription)") }
         // E.g. display sleep can tear the virtual display down underneath the
         // stream — rebuild instead of sitting dead until an app restart.
-        guard !stopped, mode == .extend else { return }
+        guard !stopped, mode.usesVirtualDisplay else { return }
         invalidateCapturePipeline()
         self.stream = nil
         scheduleCaptureRecovery()
@@ -2810,7 +2834,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// display's picture for a sustained stretch (#391).
     private func capturingAnotherDisplay(_ sampleBuffer: CMSampleBuffer) -> Bool {
         let displayID = captureDisplayID
-        guard mode == .extend, displayID != 0,
+        guard mode.usesVirtualDisplay, displayID != 0,
               wrongDisplayReattaches < maxWrongDisplayReattaches,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
@@ -2833,7 +2857,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// a fresh one to our display. A new SCShareableContent lookup resolves
     /// the display correctly; the running stream is what went wrong.
     private func reattachCaptureToOwnDisplay() {
-        guard !stopped, mode == .extend, let stream else { return }
+        guard !stopped, mode.usesVirtualDisplay, let stream else { return }
         // The last frame is the other display's picture: never replay it.
         invalidateCapturePipeline(discardingLastFrame: true)
         self.stream = nil

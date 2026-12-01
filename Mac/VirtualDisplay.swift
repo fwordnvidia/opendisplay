@@ -25,6 +25,10 @@ final class VirtualDisplay {
 
     private var originRestore: OriginRestore
     private let onOriginChange: ((CGPoint, CGSize) -> Void)?
+    private let preferPrimary: Bool
+    private var primaryRefusals = 0
+    private var primaryRetryAfter = Date.distantPast
+    private var warpedCursorToPrimary = false
     /// Called once on the main thread when macOS keeps refusing a 2x target
     /// (or keeps dropping it from the mode list), with the refused size. The
     /// display is then running some other mode, so the owner should resize
@@ -43,6 +47,7 @@ final class VirtualDisplay {
     init?(name: String, pointsWide: Int, pointsHigh: Int, scale: Int = 2,
           descriptorMaxPixelsPerAxis: Int, sizeInMillimeters: CGSize,
           serialNum: UInt32 = 0x0001, productID: UInt32 = 0x4F53,
+          preferPrimary: Bool = false,
           restoreOrigin: CGPoint? = nil,
           onOriginChange: ((CGPoint, CGSize) -> Void)? = nil) {
         self.pointsWide = pointsWide
@@ -56,6 +61,7 @@ final class VirtualDisplay {
                                        descriptorMaxPixelsPerAxis,
                                        Self.reservedPixelsPerAxis)
         maxPixelsPerAxis = (maximumPixelsPerAxis + 1) & ~1
+        self.preferPrimary = preferPrimary
         self.originRestore = OriginRestore(target: restoreOrigin)
         self.onOriginChange = onOriginChange
 
@@ -157,6 +163,15 @@ final class VirtualDisplay {
         hidpiRetryAfter = .distantPast
 
         guard let origin else {
+            if preferPrimary {
+                let size = CGSize(width: pointsWide, height: pointsHigh)
+                let deadline = ContinuousClock.now + .milliseconds(500)
+                while CGDisplayBounds(display.displayID).size != size, ContinuousClock.now < deadline {
+                    do { try await Task.sleep(for: .milliseconds(10)) } catch { break }
+                }
+                guard !Task.isCancelled, stillCurrent() else { return true }
+                promoteToPrimaryIfNeeded()
+            }
             Log.info("virtual display \(display.displayID) resized to \(pointsWide)x\(pointsHigh)pt @\(scale)x")
             return true
         }
@@ -289,10 +304,64 @@ final class VirtualDisplay {
     private static let hidpiRefusalsBeforeBackoff = 5
     private static let hidpiRetryInterval: TimeInterval = 30
 
+    /// Promotes this virtual display to macOS Main Display `(0, 0)` while
+    /// shifting sibling displays so their relative layout stays intact.
+    @MainActor
+    func promoteToPrimaryIfNeeded() {
+        guard preferPrimary, Date() >= primaryRetryAfter else { return }
+        let id = display.displayID
+        if CGMainDisplayID() == id && CGDisplayBounds(id).origin == .zero {
+            primaryRefusals = 0
+            return
+        }
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return }
+        let active = ids.prefix(Int(count)).map { (id: $0, bounds: CGDisplayBounds($0)) }
+        let updates = DisplayArrangement.shiftedOriginsToMakePrimary(targetID: id, displays: active)
+        guard !updates.isEmpty else { return }
+
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return }
+        for entry in updates {
+            CGConfigureDisplayOrigin(config, entry.id,
+                                     Int32(entry.origin.x.rounded()),
+                                     Int32(entry.origin.y.rounded()))
+        }
+        let err = CGCompleteDisplayConfiguration(config, .forSession)
+        if err == .success, CGMainDisplayID() == id {
+            primaryRefusals = 0
+            if !warpedCursorToPrimary {
+                let bounds = CGDisplayBounds(id)
+                let currentCursor = CGEvent(source: nil)?.location ?? .zero
+                if !bounds.contains(currentCursor), bounds.width > 0, bounds.height > 0 {
+                    CGWarpMouseCursorPosition(CGPoint(x: bounds.midX, y: bounds.midY))
+                }
+                warpedCursorToPrimary = true
+            }
+            Log.info("virtual display \(id) promoted to main display")
+            return
+        }
+
+        primaryRefusals += 1
+        if primaryRefusals <= Self.hidpiRefusalsBeforeBackoff {
+            Log.info("failed to promote display \(id) to main display (result \(err.rawValue))")
+        }
+        if primaryRefusals >= Self.hidpiRefusalsBeforeBackoff {
+            primaryRetryAfter = Date().addingTimeInterval(Self.hidpiRetryInterval)
+        }
+    }
+
     /// Arrangement restore + observation (#116): enforce the caller's
     /// device-keyed origin while macOS may still restore its own stale record
     /// for this identity, then report user drags. Policy in `OriginRestore`.
+    @MainActor
     private func manageOrigin() {
+        if preferPrimary {
+            promoteToPrimaryIfNeeded()
+            return
+        }
         let id = display.displayID
         let origin = CGDisplayBounds(id).origin
         switch originRestore.tick(origin: origin) {
